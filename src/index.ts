@@ -1,7 +1,7 @@
 import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { migrate } from "drizzle-orm/postgres-js/migrator";
-import { app } from "./app";
+import { apiProtocol, createApiServer } from "./httpServer";
 import { env } from "./config/env";
 import { initializeDatabase, getDb } from "./db/client";
 import { ensureDefaultCategories } from "./services/ensureDefaultCategories";
@@ -33,12 +33,12 @@ async function start() {
     process.exit(1);
   }
 
-  app.listen(env.PORT, env.HOST, () => {
+  createApiServer().listen(env.PORT, env.HOST, () => {
     // eslint-disable-next-line no-console
-    console.log(`NLBB backend running on http://localhost:${env.PORT} (host ${env.HOST})`);
+    console.log(`NLBB backend running on ${apiProtocol}://${env.HOST}:${env.PORT}`);
     for (const address of listLanAddresses()) {
       // eslint-disable-next-line no-console
-      console.log(`  reachable at http://${address}:${env.PORT}/api`);
+      console.log(`  reachable at ${apiProtocol}://${address}:${env.PORT}/api`);
     }
     if (!env.SUPABASE_JWT_SECRET) {
       // eslint-disable-next-line no-console

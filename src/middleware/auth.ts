@@ -1,4 +1,5 @@
 import { eq, sql } from "drizzle-orm";
+import { timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import { env } from "../config/env";
 import { getDb } from "../db/client";
@@ -20,12 +21,10 @@ export interface AuthenticatedUser {
 
 const isValidAdminApiKey = (req: Request) => {
   const adminApiKey = req.headers["x-admin-api-key"];
-  return (
-    env.ADMIN_API_KEY_ENABLED &&
-    !!env.ADMIN_API_KEY &&
-    typeof adminApiKey === "string" &&
-    adminApiKey === env.ADMIN_API_KEY
-  );
+  if (!env.ADMIN_API_KEY_ENABLED || !env.ADMIN_API_KEY || typeof adminApiKey !== "string") return false;
+  const presented = Buffer.from(adminApiKey);
+  const expected = Buffer.from(env.ADMIN_API_KEY);
+  return presented.length === expected.length && timingSafeEqual(presented, expected);
 };
 
 const SUPABASE_AUTH_TIMEOUT_MS = 8_000;
@@ -192,7 +191,7 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
 };
 
 export const requireAdminAccess = async (req: Request, _res: Response, next: NextFunction) => {
-  if (isValidAdminApiKey(req)) {
+  if (["GET", "HEAD"].includes(req.method) && isValidAdminApiKey(req)) {
     req.auth = {
       uid: "admin-web-proxy",
       email: "proxy@nlbb.local",
@@ -208,6 +207,24 @@ export const requireAdminAccess = async (req: Request, _res: Response, next: Nex
     if (req.auth.role !== "admin") {
       return next(new ApiError(403, "Insufficient permissions", "FORBIDDEN"));
     }
+    return next();
+  } catch (error) {
+    return next(error);
+  }
+};
+
+export const getVerifiedAdminAccessToken = (req: Request) => {
+  if (req.auth?.role !== "admin" || req.auth.sessionId === "admin-web-proxy") {
+    throw new ApiError(403, "Sign in with your admin account", "ADMIN_SESSION_REQUIRED");
+  }
+  return extractBearerToken(req.headers.authorization);
+};
+
+export const requireAdminMfaForWrites = (req: Request, _res: Response, next: NextFunction) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  try {
+    const claims = readVerifiedTokenClaims(getVerifiedAdminAccessToken(req));
+    if (claims?.aal !== "aal2") throw new ApiError(403, "Verify your authenticator in Admin Security, then retry", "ADMIN_MFA_REQUIRED");
     return next();
   } catch (error) {
     return next(error);

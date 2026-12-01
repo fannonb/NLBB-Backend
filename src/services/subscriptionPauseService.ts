@@ -93,6 +93,8 @@ export const pauseProviderSubscription = async (
   await appendAdminLog({
     type: "subscription",
     text: `Subscription payments paused for ${provider.name}${reason ? `: ${trimReason(reason)}` : ""}`,
+    actorUid,
+    target: { type: "provider", id: providerId, reason: trimReason(reason) ?? "Subscription payments paused" },
   });
   return getSubscription(providerId);
 };
@@ -130,6 +132,8 @@ export const resumeProviderSubscription = async (providerId: string, actorUid: s
   await appendAdminLog({
     type: "subscription",
     text: `Subscription payments reinstated for ${provider.name} by ${actorUid}`,
+    actorUid,
+    target: { type: "provider", id: providerId, reason: "Subscription payments reinstated" },
   });
   return getSubscription(providerId);
 };
@@ -167,6 +171,8 @@ export const setGlobalSubscriptionPause = async (
     await appendAdminLog({
       type: "subscription",
       text: `Subscription payments paused for all providers${reason ? `: ${trimReason(reason)}` : ""}`,
+      actorUid,
+      target: { type: "platform", id: SETTINGS_ID, reason: trimReason(reason) ?? "Subscription payments paused globally" },
     });
   } else {
     await db
@@ -192,6 +198,8 @@ export const setGlobalSubscriptionPause = async (
     await appendAdminLog({
       type: "subscription",
       text: `Subscription payments reinstated for all providers by ${actorUid}`,
+      actorUid,
+      target: { type: "platform", id: SETTINGS_ID, reason: "Subscription payments reinstated globally" },
     });
   }
 

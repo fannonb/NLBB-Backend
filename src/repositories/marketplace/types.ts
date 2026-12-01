@@ -11,7 +11,18 @@ export interface AuthContext {
   role: string;
 }
 
-export type ProviderListItem = Provider & { isSubscribed: boolean };
+export type ProviderListItem = Omit<Provider, "ownerUserId"> & { ownerUserId?: string; isSubscribed: boolean };
+
+export interface ProviderCardFilters {
+  search?: string;
+  category?: string;
+  minRating?: number;
+  maxPrice?: number;
+  openNow?: boolean;
+  ids?: string[];
+  cursor?: { name: string; id: string };
+  limit: number;
+}
 
 export interface MarketplaceCategory {
   id: string;

@@ -361,7 +361,7 @@ export const createBooking = async (
 
 
     await createNotification({
-      userId: provider.ownerUserId,
+      userId: lockedProvider.ownerUserId,
       title: "New Booking Request",
       body: `You have a new booking request for ${resolvedService.name}.`,
       type: "booking",

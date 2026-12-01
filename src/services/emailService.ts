@@ -559,7 +559,7 @@ export const getEmailDiagnostics = (): MailDiagnostic => {
         : buildSmtpCandidates().map((candidate) => ({
             label: candidate.label,
             provider: "smtp" as const,
-            port: candidate.options.port ?? 0,
+            port: Number(candidate.options.port ?? 0),
             secure: Boolean(candidate.options.secure),
             requireTLS: Boolean(candidate.options.requireTLS),
             ignoreTLS: Boolean(candidate.options.ignoreTLS),

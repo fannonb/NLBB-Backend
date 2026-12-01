@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { getPublicReleaseConfig } from "../config/features";
-import { getPlatformSettings } from "../services/subscriptionPgService";
+import { DEFAULT_PLAN_AMOUNT, getPlatformSettings } from "../services/subscriptionPgService";
 import { asyncHandler } from "../utils/asyncHandler";
 
 export const configRouter = Router();
@@ -14,6 +14,7 @@ configRouter.get(
       success: true,
       data: {
         ...config,
+        providerMonthlyPriceKes: DEFAULT_PLAN_AMOUNT,
         featureFlags: {
           ...config.featureFlags,
           subscriptionsPaused: settings.subscriptionsPaused,

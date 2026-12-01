@@ -9,6 +9,7 @@ export interface SupabaseAccessTokenClaims {
   aud?: string | string[];
   nbf?: number;
   role?: string;
+  aal?: "aal1" | "aal2";
   // Supabase emits either RFC-8176 strings or { method, timestamp } entries.
   amr?: Array<string | { method?: string; timestamp?: number }>;
 }

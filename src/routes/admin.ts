@@ -1,10 +1,14 @@
 import { Router } from "express";
 import { z } from "zod";
-import { requireAdminAccess } from "../middleware/auth";
+import { requireAdminAccess, requireAdminMfaForWrites } from "../middleware/auth";
+import { adminMfa } from "./adminMfa";
+import { withDbTransaction } from "../db/client";
 import {
   createAdminCategory,
   deleteAdminCategory,
   getAdminDashboardData,
+  getAdminMarketplaceUserCounts,
+  getAdminProviderListCounts,
   getAdminRevenueReport,
   listAdminCategories,
   listAdminProviders,
@@ -27,6 +31,8 @@ import { asyncHandler } from "../utils/asyncHandler";
 export const adminRouter = Router();
 
 adminRouter.use(requireAdminAccess);
+adminRouter.use("/mfa", adminMfa);
+adminRouter.use(requireAdminMfaForWrites);
 
 const categoryIconSchema = z.enum(CATEGORY_ICON_VALUES);
 const categoryCreateSchema = z.object({
@@ -39,6 +45,13 @@ const categoryUpdateSchema = categoryCreateSchema.partial().refine(
   (payload) => Object.keys(payload).length > 0,
   "At least one category field is required"
 );
+const pagination = {
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  offset: z.coerce.number().int().min(0).max(1_000_000).optional(),
+  counts: z.literal("true").optional(),
+};
+const pageResult = <T,>(rows: T[], limit?: number, counts?: Record<string, number>) =>
+  limit === undefined ? rows : { items: rows.slice(0, limit), hasMore: rows.length > limit, counts };
 
 adminRouter.get(
   "/categories",
@@ -50,7 +63,7 @@ adminRouter.get(
 adminRouter.post(
   "/categories",
   asyncHandler(async (req, res) => {
-    const category = await createAdminCategory(categoryCreateSchema.parse(req.body), req.auth!.uid);
+    const category = await withDbTransaction(() => createAdminCategory(categoryCreateSchema.parse(req.body), req.auth!.uid));
     res.status(201).json({ success: true, data: category });
   })
 );
@@ -58,11 +71,11 @@ adminRouter.post(
 adminRouter.patch(
   "/categories/:categoryId",
   asyncHandler(async (req, res) => {
-    const category = await updateAdminCategory(
+    const category = await withDbTransaction(() => updateAdminCategory(
       req.params.categoryId,
       categoryUpdateSchema.parse(req.body),
       req.auth!.uid
-    );
+    ));
     if (!category) {
       return res.status(404).json({
         success: false,
@@ -76,7 +89,7 @@ adminRouter.patch(
 adminRouter.delete(
   "/categories/:categoryId",
   asyncHandler(async (req, res) => {
-    const result = await deleteAdminCategory(req.params.categoryId, req.auth!.uid);
+    const result = await withDbTransaction(() => deleteAdminCategory(req.params.categoryId, req.auth!.uid));
     if (!result) {
       return res.status(404).json({
         success: false,
@@ -101,14 +114,18 @@ adminRouter.get(
     const query = z
       .object({
         status: z.string().optional(),
-        q: z.string().optional(),
+        q: z.string().max(200).optional(),
+        ...pagination,
       })
       .parse(req.query);
     const providers = await listAdminProviders({
       status: query.status,
       query: query.q,
+      limit: query.limit === undefined ? undefined : query.limit + 1,
+      offset: query.offset,
     });
-    res.json({ success: true, data: providers });
+    const counts = query.counts ? await getAdminProviderListCounts() : undefined;
+    res.json({ success: true, data: pageResult(providers, query.limit, counts) });
   })
 );
 
@@ -118,11 +135,11 @@ adminRouter.patch(
     const payload = z
       .object({ status: z.enum(["pending", "approved", "suspended"]) })
       .parse(req.body);
-    const provider = await updateProviderAdminStatus(
+    const provider = await withDbTransaction(() => updateProviderAdminStatus(
       req.params.providerId,
       payload.status,
       req.auth!.uid
-    );
+    ));
     if (!provider) {
       return res.status(404).json({
         success: false,
@@ -140,11 +157,11 @@ adminRouter.patch(
   "/providers/:providerId/verify",
   asyncHandler(async (req, res) => {
     const payload = z.object({ isVerified: z.boolean() }).parse(req.body);
-    const provider = await updateProviderAdminStatus(
+    const provider = await withDbTransaction(() => updateProviderAdminStatus(
       req.params.providerId,
       payload.isVerified ? "approved" : "pending",
       req.auth!.uid
-    );
+    ));
     if (!provider) {
       return res.status(404).json({
         success: false,
@@ -161,7 +178,7 @@ adminRouter.patch(
 adminRouter.delete(
   "/providers/:providerId",
   asyncHandler(async (req, res) => {
-    const result = await deleteAdminProvider(req.params.providerId, req.auth!.uid);
+    const result = await withDbTransaction(() => deleteAdminProvider(req.params.providerId, req.auth!.uid));
     if (!result) {
       return res.status(404).json({
         success: false,
@@ -181,14 +198,20 @@ adminRouter.get(
     const query = z
       .object({
         status: z.string().optional(),
-        q: z.string().optional(),
+        q: z.string().max(200).optional(),
+        role: z.enum(["all", "customer", "provider", "admin", "marketplace"]).optional(),
+        ...pagination,
       })
       .parse(req.query);
     const users = await listAdminUsers({
       status: query.status,
       query: query.q,
+      role: query.role,
+      limit: query.limit === undefined ? undefined : query.limit + 1,
+      offset: query.offset,
     });
-    res.json({ success: true, data: users });
+    const counts = query.counts ? await getAdminMarketplaceUserCounts() : undefined;
+    res.json({ success: true, data: pageResult(users, query.limit, counts) });
   })
 );
 
@@ -196,7 +219,7 @@ adminRouter.patch(
   "/users/:userId/status",
   asyncHandler(async (req, res) => {
     const payload = z.object({ status: z.enum(["active", "disabled"]) }).parse(req.body);
-    const user = await updateAdminUserStatus(req.params.userId, payload.status, req.auth!.uid);
+    const user = await withDbTransaction(() => updateAdminUserStatus(req.params.userId, payload.status, req.auth!.uid));
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -210,7 +233,7 @@ adminRouter.patch(
 adminRouter.delete(
   "/users/:userId",
   asyncHandler(async (req, res) => {
-    const result = await softDeleteAdminUser(req.params.userId, req.auth!.uid);
+    const result = await withDbTransaction(() => softDeleteAdminUser(req.params.userId, req.auth!.uid));
     if (!result) {
       return res.status(404).json({
         success: false,

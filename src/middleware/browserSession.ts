@@ -4,7 +4,7 @@ import { ApiError } from "../utils/apiError";
 
 const ACCESS_COOKIE = "nlbb_access";
 const REFRESH_COOKIE = "nlbb_refresh";
-const secure = env.APP_ENV === "production" || env.NODE_ENV === "production" || env.APP_BASE_URL.startsWith("https:");
+const secure = env.APP_ENV === "production" || env.NODE_ENV === "production" || env.APP_BASE_URL.startsWith("https:") || Boolean(env.TLS_CERT_FILE?.trim());
 const cookieOptions = { httpOnly: true, secure, sameSite: secure ? "none" as const : "lax" as const, path: "/api" };
 
 export const readSessionCookie = (req: Request, name: "access" | "refresh") => {

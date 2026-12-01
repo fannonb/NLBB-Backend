@@ -1,7 +1,8 @@
-import { asc, and, count, desc, eq, max, ne, or, sql } from "drizzle-orm";
-import { getDb } from "../db/client";
+import { asc, and, count, desc, eq, inArray, max, ne, or, sql } from "drizzle-orm";
+import { getDb, withDbTransaction } from "../db/client";
 import {
   adminLogs,
+  auditLog,
   bookings,
   categories,
   payments,
@@ -59,9 +60,18 @@ interface AdminLogRow {
   createdAt: string;
 }
 
+type AdminLogInput = Omit<AdminLogRow, "id" | "createdAt"> & {
+  createdAt?: string;
+  actorUid?: string;
+  target?: { type: string; id: string; reason: string };
+};
+
 interface ListFilters {
   status?: string;
   query?: string;
+  role?: string;
+  limit?: number;
+  offset?: number;
 }
 
 const DEFAULT_AVATAR =
@@ -72,6 +82,24 @@ const formatDate = (value?: Date | null) => {
     return "-";
   }
   return value.toISOString();
+};
+
+export const getAdminProviderListCounts = async () => {
+  const rows = await getDb().select({ status: providers.adminStatus, total: count() }).from(providers)
+    .where(ne(providers.adminStatus, "deleted")).groupBy(providers.adminStatus);
+  return Object.fromEntries(rows.map(({ status, total }) => [status, total]));
+};
+
+export const getAdminMarketplaceUserCounts = async () => {
+  const rows = await getDb().select({ role: users.role, status: users.status, total: count() }).from(users)
+    .where(inArray(users.role, ["customer", "provider"])).groupBy(users.role, users.status);
+  const counts = { total: 0, customer: 0, provider: 0, disabled: 0 };
+  for (const row of rows) {
+    counts.total += row.total;
+    if (row.role === "customer" || row.role === "provider") counts[row.role] += row.total;
+    if (row.status === "disabled") counts.disabled += row.total;
+  }
+  return counts;
 };
 
 const formatRelativeTime = (iso?: string) => {
@@ -180,22 +208,29 @@ const categoryRecord = (
   createdAt: category.createdAt.toISOString(),
 });
 
-export const appendAdminLog = async (input: Omit<AdminLogRow, "id" | "createdAt"> & { createdAt?: string }) => {
-  const db = getDb();
-  await db.insert(adminLogs).values({
-    actorUserId: null,
-    targetType: "system",
-    targetId: "system",
-    action: input.type,
-    summary: input.text,
-    createdAt: input.createdAt ? new Date(input.createdAt) : new Date(),
-  });
-};
-
-const queueAdminLog = (input: Omit<AdminLogRow, "id" | "createdAt"> & { createdAt?: string }) => {
-  void appendAdminLog(input).catch((error) => {
-    // eslint-disable-next-line no-console
-    console.error("[adminLog] write failed:", error);
+export const appendAdminLog = async (input: AdminLogInput) => {
+  const actorUserId = toActorUserId(input.actorUid);
+  const createdAt = input.createdAt ? new Date(input.createdAt) : new Date();
+  await withDbTransaction(async () => {
+    const db = getDb();
+    await db.insert(adminLogs).values({
+      actorUserId,
+      targetType: input.target?.type ?? "system",
+      targetId: input.target?.id ?? "system",
+      action: input.type,
+      summary: input.text,
+      createdAt,
+    });
+    if (input.target) {
+      await db.insert(auditLog).values({
+        actorUserId,
+        eventType: input.type,
+        targetType: input.target.type,
+        targetId: input.target.id,
+        metadataJson: JSON.stringify({ reason: input.target.reason, actorUid: input.actorUid }),
+        createdAt,
+      });
+    }
   });
 };
 
@@ -250,7 +285,7 @@ export const createAdminCategory = async (payload: AdminCategoryInput, actorUid:
     })
     .returning();
 
-  queueAdminLog({ type: "category", text: `${name} category created by ${actorUid}` });
+  await appendAdminLog({ type: "category", text: `${name} category created`, actorUid, target: { type: "category", id: created.id, reason: "Category created" } });
   return categoryRecord(created, 0);
 };
 
@@ -297,7 +332,7 @@ export const updateAdminCategory = async (
     .from(providerServices)
     .where(eq(providerServices.categoryId, categoryId));
 
-  queueAdminLog({ type: "category", text: `${name} category updated by ${actorUid}` });
+  await appendAdminLog({ type: "category", text: `${name} category updated`, actorUid, target: { type: "category", id: categoryId, reason: "Category settings updated" } });
   return categoryRecord(updated, Number(serviceCountRow?.total ?? 0));
 };
 
@@ -331,9 +366,11 @@ export const deleteAdminCategory = async (categoryId: string, actorUid: string) 
   }
 
   await db.delete(categories).where(eq(categories.id, categoryId));
-  queueAdminLog({
+  await appendAdminLog({
     type: "category",
     text: `${existing.name} category permanently deleted by ${actorUid}`,
+    actorUid,
+    target: { type: "category", id: categoryId, reason: "Category permanently deleted" },
   });
 
   return { id: categoryId, deleted: true };
@@ -387,36 +424,33 @@ const pushActivity = (
 export const listAdminProviders = async (filters: ListFilters) => {
   const db = getDb();
   const settings = await getPlatformSettings();
-  const providerRows = await db.select().from(providers);
-  const userRows = await db.select().from(users);
-  const subscriptionRows = await db.select().from(providerSubscriptions);
-  const bookingRows = await db.select().from(bookings);
-
-  const usersById = new Map<string, DbUser>(
-    userRows.map((user) => [user.id, {
-      id: user.id,
-      fullName: undefined,
-      email: user.email,
-      phone: user.phone ?? undefined,
-      role: user.role as UserRole,
-      status: user.status as AdminUserStatus,
-      location: undefined,
-      avatar: undefined,
-      createdAt: user.createdAt,
-      updatedAt: user.updatedAt,
-    }])
-  );
-
-  const bookingsByProvider = new Map<string, number>();
-  bookingRows.forEach((booking) => {
-    bookingsByProvider.set(booking.providerId, (bookingsByProvider.get(booking.providerId) ?? 0) + 1);
-  });
-
-  const providersList = providerRows
-    .filter((row) => row.adminStatus !== "deleted")
-    .map((provider) => {
-      const owner = usersById.get(provider.ownerUserId);
-      const subscription = subscriptionRows.find((sub) => sub.providerId === provider.id);
+  const query = filters.query?.trim();
+  const statusFilter = filters.status?.toLowerCase();
+  const selected = db.select({ provider: providers, email: users.email, ownerPhone: users.phone })
+    .from(providers).leftJoin(users, eq(providers.ownerUserId, users.id))
+    .where(and(
+      ne(providers.adminStatus, "deleted"),
+      statusFilter && statusFilter !== "all" ? eq(providers.adminStatus, statusFilter) : undefined,
+      query ? sql`position(lower(${query}) in lower(concat_ws(' ', ${providers.name}, ${providers.serviceCategories},
+        ${providers.location}, ${users.email}, ${providers.phone}, ${users.phone}))) > 0` : undefined,
+    ))
+    .orderBy(desc(providers.createdAt), asc(providers.id)).$dynamic();
+  if (filters.limit !== undefined) selected.limit(filters.limit);
+  if (filters.offset !== undefined) selected.offset(filters.offset);
+  const rows = await selected;
+  if (rows.length === 0) return [];
+  const ids = rows.map(({ provider }) => provider.id);
+  const [subscriptions, bookingCounts] = await Promise.all([
+    db.selectDistinctOn([providerSubscriptions.providerId]).from(providerSubscriptions)
+      .where(inArray(providerSubscriptions.providerId, ids))
+      .orderBy(asc(providerSubscriptions.providerId), desc(providerSubscriptions.createdAt), desc(providerSubscriptions.id)),
+    db.select({ id: bookings.providerId, total: count() }).from(bookings)
+      .where(inArray(bookings.providerId, ids)).groupBy(bookings.providerId),
+  ]);
+  const subscriptionsById = new Map(subscriptions.map((item) => [item.providerId, item]));
+  const bookingsByProvider = new Map(bookingCounts.map((item) => [item.id, item.total]));
+  return rows.map(({ provider, email, ownerPhone }) => {
+      const subscription = subscriptionsById.get(provider.id);
       const status = getProviderStatus(provider as ProviderDoc);
       const subStatus = getSubStatus(subscription, settings.subscriptionsPaused);
       const remaining = subscription ? remainingMs(subscription, settings.subscriptionsPaused) : 0;
@@ -426,8 +460,8 @@ export const listAdminProviders = async (filters: ListFilters) => {
         category: provider.categoryId ? "Provider" : "General",
         location: provider.location,
         appliedAt: formatDate(provider.createdAt),
-        phone: provider.phone ?? owner?.phone ?? "-",
-        email: owner?.email ?? "-",
+        phone: provider.phone ?? ownerPhone ?? "-",
+        email: email ?? "-",
         status,
         subscriptionStatus: subStatus,
         subscriptionPaused: subStatus === "complimentary",
@@ -446,20 +480,7 @@ export const listAdminProviders = async (filters: ListFilters) => {
         avatar: DEFAULT_AVATAR,
         bio: provider.description,
       };
-    })
-    .filter((provider) => {
-      const statusFilter = filters.status?.toLowerCase();
-      const query = filters.query?.toLowerCase().trim();
-      if (statusFilter && statusFilter !== "all" && provider.status !== statusFilter) {
-        return false;
-      }
-      if (!query) {
-        return true;
-      }
-      return [provider.name, provider.category, provider.location, provider.email].join(" ").toLowerCase().includes(query);
     });
-
-  return providersList.sort((a, b) => new Date(b.appliedAt).getTime() - new Date(a.appliedAt).getTime());
 };
 
 export const updateProviderAdminStatus = async (
@@ -498,6 +519,8 @@ export const updateProviderAdminStatus = async (
   await appendAdminLog({
     type: status === "approved" ? "verification" : "suspension",
     text: `${provider.name} was ${status} by admin`,
+    actorUid,
+    target: { type: "provider", id: providerId, reason: `Listing status changed to ${status}` },
   });
 
   const { id: _providerId, ...rest } = provider;
@@ -521,6 +544,8 @@ export const deleteAdminProvider = async (providerId: string, actorUid: string) 
   await appendAdminLog({
     type: "suspension",
     text: `${provider.name} provider account permanently deleted by ${actorUid}`,
+    actorUid,
+    target: { type: "provider", id: providerId, reason: "Provider account permanently deleted" },
   });
 
   return { id: providerId, deleted: true };
@@ -528,23 +553,25 @@ export const deleteAdminProvider = async (providerId: string, actorUid: string) 
 
 export const listAdminUsers = async (filters: ListFilters) => {
   const db = getDb();
-  const userRows = await db.select().from(users);
-  const bookingRows = await db.select().from(bookings);
-  const profileRows = await db.select().from(userProfiles);
-
-  const bookingCountByCustomer = new Map<string, number>();
-  bookingRows.forEach((booking) => {
-    bookingCountByCustomer.set(booking.customerUserId, (bookingCountByCustomer.get(booking.customerUserId) ?? 0) + 1);
-  });
-  const profilesByUserId = new Map(profileRows.map((profile) => [profile.userId, profile]));
-
-  const query = filters.query?.toLowerCase().trim();
-  const statusFilter = filters.status?.toLowerCase();
-
-  return userRows
-    .filter((u) => u.role === "customer")
-    .map((user) => {
-      const profile = profilesByUserId.get(user.id);
+  const query = filters.query?.trim();
+  const status = filters.status?.toLowerCase();
+  const role = filters.role ?? "customer";
+  const selected = db.select({ user: users, profile: userProfiles })
+    .from(users).leftJoin(userProfiles, eq(userProfiles.userId, users.id))
+    .where(and(
+      role === "marketplace" ? inArray(users.role, ["customer", "provider"]) : role === "all" ? undefined : eq(users.role, role),
+      status && status !== "all" ? eq(users.status, status) : undefined,
+      query ? sql`position(lower(${query}) in lower(concat_ws(' ', ${userProfiles.fullName}, ${users.email}, ${users.phone}, ${userProfiles.location}))) > 0` : undefined,
+    ))
+    .orderBy(desc(sql`coalesce(${userProfiles.createdAt}, ${users.createdAt})`), asc(users.id)).$dynamic();
+  if (filters.limit !== undefined) selected.limit(filters.limit);
+  if (filters.offset !== undefined) selected.offset(filters.offset);
+  const rows = await selected;
+  if (rows.length === 0) return [];
+  const counts = await db.select({ id: bookings.customerUserId, total: count() }).from(bookings)
+    .where(inArray(bookings.customerUserId, rows.map(({ user }) => user.id))).groupBy(bookings.customerUserId);
+  const bookingCountByCustomer = new Map(counts.map((item) => [item.id, item.total]));
+  return rows.map(({ user, profile }) => {
       return {
         id: user.id,
         name: profile?.fullName ?? user.email ?? "Unknown",
@@ -557,17 +584,7 @@ export const listAdminUsers = async (filters: ListFilters) => {
         avatar: profile?.avatarUrl ?? DEFAULT_AVATAR,
         location: profile?.location ?? "-",
       };
-    })
-    .filter((user) => {
-      if (statusFilter && statusFilter !== "all" && user.status !== statusFilter) {
-        return false;
-      }
-      if (!query) {
-        return true;
-      }
-      return [user.name, user.email, user.phone].join(" ").toLowerCase().includes(query);
-    })
-    .sort((a, b) => new Date(b.joinedAt).getTime() - new Date(a.joinedAt).getTime());
+    });
 };
 
 export const updateAdminUserStatus = async (
@@ -575,6 +592,9 @@ export const updateAdminUserStatus = async (
   status: AdminUserStatus,
   actorUid: string
 ) => {
+  if (status === "disabled" && userId === actorUid) {
+    throw new ApiError(400, "You can’t disable your own admin account", "SELF_DISABLE_NOT_ALLOWED");
+  }
   const db = getDb();
   const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
   if (!user) {
@@ -592,6 +612,8 @@ export const updateAdminUserStatus = async (
   await appendAdminLog({
     type: status === "disabled" ? "suspension" : "verification",
     text: `${user.email} account set to ${status} by ${actorUid}`,
+    actorUid,
+    target: { type: "user", id: userId, reason: `Account access changed to ${status}` },
   });
 
   const { id: _userId, ...restUser } = user;
@@ -622,6 +644,8 @@ export const hardDeleteAdminUser = async (userId: string, actorUid: string) => {
   await appendAdminLog({
     type: "suspension",
     text: `${user.email ?? userId} account permanently deleted by ${actorUid}`,
+    actorUid,
+    target: { type: "user", id: userId, reason: "User account permanently deleted" },
   });
 
   return { id: userId, deleted: true };
@@ -760,26 +784,29 @@ export const getAdminRevenueReport = async () => {
 
 export const getAdminDashboardData = async () => {
   const db = getDb();
-  const overview = await getAdminOverview();
-  const providersList = await listAdminProviders({});
-  const usersList = await listAdminUsers({});
-  const revenue = await getAdminRevenueReport();
-  const verificationEvents = await db
-    .select()
-    .from(providerVerificationEvents)
-    .orderBy(desc(providerVerificationEvents.createdAt))
-    .limit(12);
-  const recentBookings = await db
-    .select()
-    .from(bookings)
-    .orderBy(desc(bookings.createdAt))
-    .limit(40);
-  const providerNameById = new Map(providersList.map((provider) => [provider.id, provider.name]));
-  const customerNameById = new Map(usersList.map((user) => [user.id, user.name]));
+  const [overview, pendingProviders, recentCustomers, revenue, verificationEvents, recentBookings, providerCounts, userCounts] = await Promise.all([
+    getAdminOverview(),
+    listAdminProviders({ status: "pending", limit: 12 }),
+    listAdminUsers({ limit: 20 }),
+    getAdminRevenueReport(),
+    db.select().from(providerVerificationEvents).orderBy(desc(providerVerificationEvents.createdAt)).limit(12),
+    db.select().from(bookings).orderBy(desc(bookings.createdAt)).limit(40),
+    getAdminProviderListCounts(),
+    getAdminMarketplaceUserCounts(),
+  ]);
+  const providerIds = [...new Set([...verificationEvents.map((event) => event.providerId), ...recentBookings.map((booking) => booking.providerId)])];
+  const customerIds = [...new Set(recentBookings.map((booking) => booking.customerUserId))];
+  const [namedProviders, namedCustomers] = await Promise.all([
+    providerIds.length ? db.select({ id: providers.id, name: providers.name }).from(providers).where(inArray(providers.id, providerIds)) : [],
+    customerIds.length ? db.select({ id: users.id, name: userProfiles.fullName, email: users.email }).from(users)
+      .leftJoin(userProfiles, eq(userProfiles.userId, users.id)).where(inArray(users.id, customerIds)) : [],
+  ]);
+  const providerNameById = new Map(namedProviders.map((provider) => [provider.id, provider.name]));
+  const customerNameById = new Map(namedCustomers.map((user) => [user.id, user.name ?? user.email]));
   const activityEvents: DashboardActivityEvent[] = [];
   const seen = new Set<string>();
 
-  usersList.slice(0, 20).forEach((user) => {
+  recentCustomers.forEach((user) => {
     const label = `New customer registered: ${user.name}`;
     pushActivity(activityEvents, seen, {
       id: `signup:${user.id}`,
@@ -789,10 +816,7 @@ export const getAdminDashboardData = async () => {
     });
   });
 
-  providersList
-    .filter((provider) => provider.status === "pending")
-    .slice(0, 12)
-    .forEach((provider) => {
+  pendingProviders.forEach((provider) => {
       pushActivity(activityEvents, seen, {
         id: `pending:${provider.id}`,
         type: "verification",
@@ -865,20 +889,20 @@ export const getAdminDashboardData = async () => {
   const weeklySignups = [
     {
       day: new Date().toLocaleDateString("en-US", { weekday: "short" }),
-      customers: usersList.length,
-      providers: providersList.length,
+      customers: userCounts.customer,
+      providers: Object.values(providerCounts).reduce((sum, total) => sum + total, 0),
     },
   ];
 
   return {
     metrics: {
       // "Total Users" card in admin UI represents customer accounts only.
-      totalUsers: usersList.filter((user) => user.role === "customer").length,
-      activeProviders: providersList.filter((provider) => provider.status === "approved").length,
+      totalUsers: userCounts.customer,
+      activeProviders: providerCounts.approved ?? 0,
       monthlyRevenue: revenue.summary.thisMonth,
       activeSubscriptions: overview.activeSubscriptions,
       totalBookings: overview.totalBookings,
-      pendingProviders: providersList.filter((provider) => provider.status === "pending").length,
+      pendingProviders: providerCounts.pending ?? 0,
       ytdRevenue: revenue.summary.totalRevenue,
       revenueTrendNote: revenue.summary.monthOverMonthNote,
       subscriptionBadge: `${overview.activeSubscriptions} active subscriptions`,
@@ -888,7 +912,7 @@ export const getAdminDashboardData = async () => {
         { label: "Pending", value: revenue.summary.pendingAmount },
       ],
     },
-    pendingProviders: providersList.filter((provider) => provider.status === "pending").slice(0, 10),
+    pendingProviders: pendingProviders.slice(0, 10),
     activity,
     weeklySignups,
     monthlyRevenue: revenue.monthlyRevenue,

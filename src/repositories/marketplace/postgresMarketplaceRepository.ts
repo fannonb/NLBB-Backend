@@ -1,5 +1,4 @@
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
-import { env } from "../../config/env";
+import { and, asc, desc, eq, gte, gt, inArray, lte, ne, or, sql } from "drizzle-orm";
 import { getDb } from "../../db/client";
 import {
   categories,
@@ -17,7 +16,7 @@ import {
   toIsoString,
   weekdayLabels,
 } from "./shared";
-import type { MarketplaceCategory, MarketplaceRepository } from "./types";
+import type { AuthContext, MarketplaceCategory, MarketplaceRepository, ProviderCardFilters } from "./types";
 import { canonicalCategorySlug } from "../../utils/categorySlug";
 import { resolvePublicMediaUrl } from "../../utils/mediaUrl";
 
@@ -124,11 +123,11 @@ const buildProviderRecord = (
             lng: Number(row.longitude),
           }
         : undefined,
-    phone: row.phone ?? row.mpesaPhone ?? undefined,
-    whatsapp: row.whatsapp ?? row.phone ?? row.mpesaPhone ?? undefined,
+    phone: row.phone ?? undefined,
+    whatsapp: row.whatsapp ?? row.phone ?? undefined,
     instagram: row.instagram ?? undefined,
     facebook: row.facebook ?? undefined,
-    mpesaPhone: row.mpesaPhone ?? row.phone ?? undefined,
+    mpesaPhone: row.mpesaPhone ?? undefined,
     openTime: primaryHours?.openTime ?? "",
     closeTime: primaryHours?.closeTime ?? "",
     workDays: openDays.map((item) => item.day).join(", "),
@@ -152,11 +151,6 @@ const buildProviderRecord = (
 
 const isOwnerOrAdmin = (providerOwnerUserId: string, currentUser?: { uid: string; role: string }) =>
   !!currentUser && (currentUser.uid === providerOwnerUserId || currentUser.role === "admin");
-
-const allowUnsubscribedPreview = env.APP_ENV !== "production";
-
-const isCustomerViewer = (currentUser?: { uid: string; role: string }) =>
-  !currentUser || currentUser.role === "customer";
 
 const fetchProvidersBase = async () => {
   const db = getDb();
@@ -332,6 +326,95 @@ const fetchProviderDetails = async (providerIds: string[]) => {
   return { servicesByProvider, mediaByProvider, hoursByProvider, subscriptionByProvider };
 };
 
+export const listProviderCards = async (filters: ProviderCardFilters, viewer?: AuthContext) => {
+  const db = getDb();
+  const { subscriptionsPaused } = await getPlatformSettings();
+  const subscription = db.select({
+    status: providerSubscriptions.status,
+    pausedAt: providerSubscriptions.pausedAt,
+    expiresAt: providerSubscriptions.expiresAt,
+    renewalAt: providerSubscriptions.renewalAt,
+  }).from(providerSubscriptions)
+    .where(eq(providerSubscriptions.providerId, providers.id))
+    .orderBy(desc(providerSubscriptions.createdAt), desc(providerSubscriptions.id))
+    .limit(1).as("listing_subscription");
+
+  const subscribed = subscriptionsPaused ? sql<boolean>`true` : sql<boolean>`coalesce((
+    ${subscription.pausedAt} is not null or
+    (${subscription.status} = 'active' and coalesce(${subscription.expiresAt}, ${subscription.renewalAt}) > now())
+  ), false)`;
+
+  const canManage = viewer?.role === "admin" ? sql`true` : viewer ? eq(providers.ownerUserId, viewer.uid) : sql`false`;
+  const search = filters.search?.trim();
+  const categoryKey = normalizeCategory(filters.category);
+  const rows = await db.select({
+    id: providers.id,
+    name: providers.name,
+    serviceCategories: providers.serviceCategories,
+    categoryName: categories.name,
+    categorySlug: categories.slug,
+    location: providers.location,
+    latitude: providers.latitude,
+    longitude: providers.longitude,
+    priceFrom: providers.priceFrom,
+    rating: providers.ratingAvg,
+    reviewCount: providers.reviewCount,
+    isVerified: providers.isVerified,
+    isOpen: providers.isOpen,
+    isSubscribed: subscribed,
+  }).from(providers)
+    .leftJoin(categories, eq(categories.id, providers.categoryId))
+    .leftJoinLateral(subscription, sql`true`)
+    .where(and(
+      ne(providers.adminStatus, "deleted"),
+      or(canManage, and(eq(providers.adminStatus, "approved"), subscribed)),
+      filters.ids ? inArray(providers.id, filters.ids) : undefined,
+      search ? sql`position(lower(${search}) in lower(concat_ws(' ', ${providers.name}, ${categories.name}, ${providers.serviceCategories}, ${providers.location}, ${providers.address}))) > 0` : undefined,
+      categoryKey ? sql`(lower(${categories.name}) = ${categoryKey} or lower(${categories.slug}) = ${categoryKey} or
+        exists (select 1 from unnest(string_to_array(${providers.serviceCategories}, ',')) as service_category
+          where lower(trim(service_category)) = ${categoryKey}))` : undefined,
+      filters.minRating !== undefined ? gte(providers.ratingAvg, String(filters.minRating)) : undefined,
+      filters.maxPrice !== undefined ? lte(providers.priceFrom, String(filters.maxPrice)) : undefined,
+      filters.openNow ? eq(providers.isOpen, true) : undefined,
+      filters.cursor ? or(gt(providers.name, filters.cursor.name), and(eq(providers.name, filters.cursor.name), gt(providers.id, filters.cursor.id))) : undefined,
+    ))
+    .orderBy(asc(providers.name), asc(providers.id))
+    .limit(filters.limit + 1);
+
+  const page = rows.slice(0, filters.limit);
+  const media = page.length === 0 ? [] : await db.select({
+    providerId: providerMedia.providerId,
+    publicUrl: providerMedia.publicUrl,
+    storageKey: providerMedia.storageKey,
+  }).from(providerMedia).where(and(
+    inArray(providerMedia.providerId, page.map((row) => row.id)),
+    eq(providerMedia.kind, "cover"),
+  )).orderBy(asc(providerMedia.sortOrder), asc(providerMedia.createdAt));
+  const covers = new Map<string, string | undefined>();
+  for (const image of media) {
+    if (!covers.has(image.providerId)) covers.set(image.providerId, resolvePublicMediaUrl(image.publicUrl, image.storageKey));
+  }
+  const last = page.at(-1);
+  return {
+    items: page.map((row) => ({
+      id: row.id,
+      name: row.name,
+      category: row.serviceCategories?.trim() || row.categoryName || row.categorySlug || "General",
+      location: row.location ?? "",
+      coverImage: covers.get(row.id),
+      coordinates: row.latitude !== null && row.longitude !== null
+        ? { lat: Number(row.latitude), lng: Number(row.longitude) } : undefined,
+      priceFrom: Number(row.priceFrom ?? 0),
+      rating: Number(row.rating ?? 0),
+      reviewCount: row.reviewCount ?? 0,
+      isOpen: row.isOpen,
+      isVerified: row.isVerified,
+      isSubscribed: row.isSubscribed,
+    })),
+    nextCursor: rows.length > filters.limit && last ? { name: last.name, id: last.id } : null,
+  };
+};
+
 export const createPostgresMarketplaceRepository = (): MarketplaceRepository => ({
   async listCategories(): Promise<MarketplaceCategory[]> {
     const db = getDb();
@@ -399,7 +482,7 @@ export const createPostgresMarketplaceRepository = (): MarketplaceRepository => 
         return false;
       }
 
-      if (!allowUnsubscribedPreview && isCustomerViewer(currentUser) && row.adminStatus !== "approved") {
+      if (row.adminStatus !== "approved" && !isOwnerOrAdmin(row.ownerUserId, currentUser)) {
         return false;
       }
 
@@ -420,12 +503,7 @@ export const createPostgresMarketplaceRepository = (): MarketplaceRepository => 
       )
     );
 
-    const customerFacingOnlySubscribed =
-      filters.onlySubscribed ?? (allowUnsubscribedPreview ? false : isCustomerViewer(currentUser));
-
-    return customerFacingOnlySubscribed
-      ? providersList.filter((provider) => provider.isSubscribed || isOwnerOrAdmin(provider.ownerUserId, currentUser))
-      : providersList;
+    return providersList.filter((provider, index) => provider.isSubscribed || isOwnerOrAdmin(filteredRows[index].ownerUserId, currentUser));
   },
 
   async getProviderById(id, currentUser) {
@@ -480,8 +558,6 @@ export const createPostgresMarketplaceRepository = (): MarketplaceRepository => 
     );
 
     if (
-      !allowUnsubscribedPreview &&
-      isCustomerViewer(currentUser) &&
       row.adminStatus !== "approved" &&
       !isOwnerOrAdmin(row.ownerUserId, currentUser)
     ) {
@@ -489,10 +565,8 @@ export const createPostgresMarketplaceRepository = (): MarketplaceRepository => 
     }
 
     if (
-      !allowUnsubscribedPreview &&
-      isCustomerViewer(currentUser) &&
       !provider.isSubscribed &&
-      !isOwnerOrAdmin(provider.ownerUserId, currentUser)
+      !isOwnerOrAdmin(row.ownerUserId, currentUser)
     ) {
       return null;
     }

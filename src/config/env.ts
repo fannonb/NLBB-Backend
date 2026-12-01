@@ -8,6 +8,8 @@ const envSchema = z.object({
   APP_ENV: z.enum(["development", "staging", "production"]).default("development"),
   PORT: z.coerce.number().int().positive().default(4000),
   HOST: z.string().default("0.0.0.0"),
+  TLS_CERT_FILE: z.string().optional(),
+  TLS_KEY_FILE: z.string().optional(),
   APP_BASE_URL: z.string().default("http://localhost:4000"),
   PASSWORD_RESET_REDIRECT_URL: z.string().default("nlbb://reset-password"),
   ALLOWED_ORIGINS: z.string().optional(),
@@ -75,7 +77,7 @@ const envSchema = z.object({
   ADMIN_API_KEY_ENABLED: z
     .string()
     .optional()
-    .transform((v) => (v ?? "true").toLowerCase() !== "false"),
+    .transform((v) => v?.toLowerCase() === "true"),
   REQUIRE_ACTIVE_USER: z
     .string()
     .optional()
@@ -83,6 +85,10 @@ const envSchema = z.object({
 });
 
 const parsedEnv = envSchema.parse(process.env);
+
+if (Boolean(parsedEnv.TLS_CERT_FILE?.trim()) !== Boolean(parsedEnv.TLS_KEY_FILE?.trim())) {
+  throw new Error("Set both TLS_CERT_FILE and TLS_KEY_FILE to enable HTTPS.");
+}
 
 const isLiveHost =
   parsedEnv.APP_ENV === "production" ||

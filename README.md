@@ -96,6 +96,10 @@ npm run seed:yes
 
 ## Environment notes
 
+For HTTPS testing on a phone, set `TLS_CERT_FILE` and `TLS_KEY_FILE` to a certificate chain and key for the API hostname. The phone must trust that certificate. Set `APP_BASE_URL`, the Expo `EXPO_PUBLIC_API_BASE_URL`, and any browser API URL to the matching HTTPS origin. Keep the key outside version control.
+
+Admin changes require a verified authenticator for the current session. Open **Security** in the admin console to set up a TOTP authenticator or verify a six-digit code. The optional shared admin API key is disabled by default and can only read records when explicitly enabled.
+
 - `ALLOWED_ORIGINS` should include your web admin origin(s), e.g. `http://localhost:3000`.
 - `DATABASE_URL` is required for the backend and for Drizzle migrations. For hosted Supabase, prefer the exact `Session pooler` URI from `Settings > Database > Connect`, especially on IPv4-only networks.
 - `SUPABASE_ANON_KEY` is recommended for backend-mediated sign-in, sign-up, and refresh flows. If omitted, the backend falls back to the service-role key for auth-client calls.

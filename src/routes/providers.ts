@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { optionalAuth, requireAuth, requireRole } from "../middleware/auth";
 import { getProviderById, listProviders } from "../services/providerService";
+import { listProviderCards } from "../repositories/marketplace/postgresMarketplaceRepository";
 import {
   addProviderService,
   createProviderServiceSchema,
@@ -24,6 +25,27 @@ import { asyncHandler } from "../utils/asyncHandler";
 import { uploadProviderMedia } from "../services/mediaStorageService";
 
 export const providersRouter = Router();
+
+providersRouter.get("/cards", optionalAuth, asyncHandler(async (req, res) => {
+  const query = z.object({
+    search: z.string().trim().max(160).optional(),
+    category: z.string().trim().max(120).optional(),
+    minRating: z.coerce.number().min(0).max(5).optional(),
+    maxPrice: z.coerce.number().nonnegative().optional(),
+    openNow: z.literal("true").optional(),
+    ids: z.string().transform((value) => value.split(",")).pipe(z.array(z.uuid()).min(1).max(50)).optional(),
+    limit: z.coerce.number().int().min(1).max(50).default(20),
+    afterName: z.string().max(256).optional(),
+    afterId: z.uuid().optional(),
+  }).refine(({ afterName, afterId }) => (afterName === undefined) === (afterId === undefined)).parse(req.query);
+  const { afterName, afterId, openNow, ...filters } = query;
+  const page = await listProviderCards({
+    ...filters,
+    openNow: openNow === "true",
+    cursor: afterName !== undefined && afterId ? { name: afterName, id: afterId } : undefined,
+  }, req.auth);
+  res.json({ success: true, data: page });
+}));
 
 const uploadMediaSchema = z.object({
   kind: z.enum(["cover", "avatar", "gallery"]),

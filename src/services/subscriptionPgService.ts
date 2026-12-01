@@ -11,7 +11,7 @@ import {
 } from "./subscriptionAccess";
 
 const DEFAULT_PLAN_CODE = "monthly";
-const DEFAULT_PLAN_AMOUNT = 500;
+export const DEFAULT_PLAN_AMOUNT = 500;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const SETTINGS_ID = "default";
 

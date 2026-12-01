@@ -40,14 +40,38 @@ export const sanitizeProvider = (
 ) => {
   // Contacts stay private for guests; signed-in customers/owners can call/WhatsApp.
   const hideContacts = !signedIn && !isOwnerOrAdmin;
-  const resolvedPhone = (provider.phone ?? provider.mpesaPhone ?? "").trim() || undefined;
-  const resolvedWhatsapp = (provider.whatsapp ?? provider.phone ?? provider.mpesaPhone ?? "").trim() || undefined;
+  const resolvedPhone = provider.phone?.trim() || undefined;
+  const resolvedWhatsapp = provider.whatsapp?.trim() || resolvedPhone;
   const services = isOwnerOrAdmin
     ? provider.services
     : provider.services.filter((service) => service.isActive !== false);
 
   return {
-    ...provider,
+    id: provider.id,
+    name: provider.name,
+    category: provider.category,
+    description: provider.description,
+    avatar: provider.avatar,
+    coverImage: provider.coverImage,
+    images: provider.images,
+    galleryImages: provider.galleryImages,
+    rating: provider.rating,
+    reviewCount: provider.reviewCount,
+    location: provider.location,
+    address: provider.address,
+    coordinates: provider.coordinates,
+    instagram: provider.instagram,
+    facebook: provider.facebook,
+    openTime: provider.openTime,
+    closeTime: provider.closeTime,
+    workDays: provider.workDays,
+    workingHours: provider.workingHours,
+    priceFrom: provider.priceFrom,
+    isVerified: provider.isVerified,
+    isOpen: provider.isOpen,
+    createdAt: provider.createdAt,
+    updatedAt: provider.updatedAt,
+    ...(isOwnerOrAdmin ? { ownerUserId: provider.ownerUserId, mpesaPhone: provider.mpesaPhone } : {}),
     isSubscribed,
     phone: hideContacts ? undefined : resolvedPhone,
     whatsapp: hideContacts ? undefined : resolvedWhatsapp,

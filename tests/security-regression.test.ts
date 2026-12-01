@@ -30,10 +30,26 @@ void (async () => {
   const sql = postgres(databaseUrl, { prepare: false, max: 10 });
   const customerId = randomUUID();
   const ownerId = randomUUID();
+  const adminId = randomUUID();
+  const authenticatorId = randomUUID();
+  let upgradedToken = "";
+  let authenticatorVerified = false;
+  const adminAuthUser = { id: adminId, email: "admin@test.local", app_metadata: {}, user_metadata: {} };
   let token = "";
   const authServer = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
-    if (req.url?.startsWith("/auth/v1/token")) {
+    if (req.url === `/auth/v1/admin/users/${adminId}/factors`) {
+      res.end(JSON.stringify(authenticatorVerified ? [{ id: authenticatorId, factor_type: "totp", status: "verified" }] : []));
+    } else if (req.url === "/auth/v1/user" && upgradedToken) {
+      res.end(JSON.stringify(adminAuthUser));
+    } else if (req.url === "/auth/v1/factors" && upgradedToken) {
+      res.end(JSON.stringify({ id: authenticatorId, type: "totp", totp: { secret: "FIXTUREKEY" } }));
+    } else if (req.url === `/auth/v1/factors/${authenticatorId}/challenge` && upgradedToken) {
+      res.end(JSON.stringify({ id: randomUUID(), type: "totp", expires_at: Math.floor(Date.now() / 1000) + 60 }));
+    } else if (req.url === `/auth/v1/factors/${authenticatorId}/verify` && upgradedToken) {
+      authenticatorVerified = true;
+      res.end(JSON.stringify({ access_token: upgradedToken, refresh_token: "fixture-mfa-refresh", expires_in: 3600, token_type: "bearer", user: adminAuthUser }));
+    } else if (req.url?.startsWith("/auth/v1/token")) {
       res.end(JSON.stringify({ access_token: token, refresh_token: "test-refresh", expires_in: 3600,
         token_type: "bearer", user: { id: customerId, email: "customer@test.local", app_metadata: {}, user_metadata: {}, email_confirmed_at: new Date().toISOString() } }));
     } else if (req.url?.startsWith("/auth/v1/logout")) {
@@ -65,10 +81,10 @@ void (async () => {
       aud: "authenticated", iss: `${process.env.SUPABASE_URL}/auth/v1`, ...overrides })).toString("base64url");
     return `${header}.${payload}.${createHmac("sha256", process.env.SUPABASE_JWT_SECRET!).update(`${header}.${payload}`).digest("base64url")}`;
   };
-  const newSession = async () => {
+  const newSession = async (userId = customerId, aal?: "aal1" | "aal2") => {
     const id = randomUUID();
-    await sql`insert into auth.sessions (id, user_id) values (${id}, ${customerId})`;
-    return { id, token: mint(id) };
+    await sql`insert into auth.sessions (id, user_id) values (${id}, ${userId})`;
+    return { id, token: mint(id, { sub: userId, aal }) };
   };
   try {
     await sql.unsafe("drop schema public cascade; create schema public; drop schema if exists auth cascade; create schema auth;");
@@ -78,6 +94,7 @@ void (async () => {
     await db.insert(schema.users).values([
       { id: customerId, email: "customer@test.local", role: "customer" },
       { id: ownerId, email: "provider@test.local", role: "provider" },
+      { id: adminId, email: "admin@test.local", role: "admin" },
     ]);
     await db.insert(schema.userProfiles).values([
       { userId: customerId, fullName: "Test Customer" }, { userId: ownerId, fullName: "Test Provider" },
@@ -191,6 +208,72 @@ void (async () => {
     apiServer = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => apiServer!.once("listening", resolve));
     const base = `http://127.0.0.1:${(apiServer.address() as { port: number }).port}/api`;
+    await test("listing responses expose only the contacts appropriate to the viewer", async () => {
+      await db.update(schema.providers).set({ phone: "0700000010", mpesaPhone: "0700000011" }).where(eq(schema.providers.id, provider.id));
+      const read = async (path: string, accessToken?: string) => {
+        const response = await fetch(`${base}${path}`, { headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {} });
+        assert.equal(response.status, 200);
+        return (await response.json() as any).data;
+      };
+      const guest = await read(`/providers/${provider.id}`);
+      assert.equal(guest.phone, undefined);
+      assert.equal(guest.mpesaPhone, undefined);
+      assert.equal(guest.ownerUserId, undefined);
+      const client = await read(`/providers/${provider.id}`, session.token);
+      assert.equal(client.phone, "0700000010");
+      assert.equal(client.mpesaPhone, undefined);
+      assert.equal(client.ownerUserId, undefined);
+      for (const userId of [ownerId, adminId]) {
+        const viewer = await newSession(userId);
+        const internal = await read(`/providers/${provider.id}`, viewer.token);
+        assert.equal(internal.mpesaPhone, "0700000011");
+        assert.equal(internal.ownerUserId, ownerId);
+      }
+      const listings = await read("/providers");
+      assert.equal(listings.find((row: any) => row.id === provider.id).mpesaPhone, undefined);
+      const cards = await read("/providers/cards?limit=1");
+      assert.equal(cards.items[0].id, provider.id);
+      assert.equal(cards.items[0].services, undefined);
+      assert.equal(cards.items[0].mpesaPhone, undefined);
+      assert.equal(cards.items[0].ownerUserId, undefined);
+    });
+    await test("admin reads are available while writes require a verified authenticator and record the action", async () => {
+      const admin = await newSession(adminId, "aal1");
+      const page = await fetch(`${base}/admin/providers?limit=1&counts=true`, { headers: { Authorization: `Bearer ${admin.token}` } });
+      assert.equal(page.status, 200);
+      assert.equal((await page.json() as any).data.counts.approved, 1);
+      const setStatus = (accessToken: string) => fetch(`${base}/admin/providers/${provider.id}/status`, {
+        method: "PATCH", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "approved" }),
+      });
+      const rejected = await setStatus(admin.token);
+      assert.equal(rejected.status, 403);
+      assert.equal((await rejected.json() as any).error.code, "ADMIN_MFA_REQUIRED");
+      const verified = await newSession(adminId, "aal2");
+      assert.equal((await setStatus(verified.token)).status, 200);
+      const [entry] = await db.select().from(schema.auditLog).where(eq(schema.auditLog.targetId, provider.id));
+      assert.equal(entry.actorUserId, adminId);
+      assert.equal(JSON.parse(entry.metadataJson ?? "{}").reason, "Listing status changed to approved");
+    });
+    await test("an admin can enroll an authenticator and activate the verified session", async () => {
+      const admin = await newSession(adminId, "aal1");
+      upgradedToken = mint(admin.id, { sub: adminId, aal: "aal2" });
+      const call = (route: string, body?: object, accessToken = admin.token) => fetch(`${base}/admin/mfa${route}`, {
+        method: body ? "POST" : "GET",
+        headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const before = await call("");
+      assert.deepEqual((await before.json() as any).data, { verified: false, factors: [] });
+      const enrollment = await call("/enroll", { refreshToken: "fixture-refresh" });
+      assert.equal(enrollment.status, 200);
+      assert.equal((await enrollment.json() as any).data.factorId, authenticatorId);
+      assert.match(enrollment.headers.get("cache-control") ?? "", /no-store/);
+      const response = await call("/verify", { refreshToken: "fixture-refresh", factorId: authenticatorId, code: "123456" });
+      assert.equal(response.status, 200);
+      const verified = await call("", undefined, (await response.json() as any).data.accessToken);
+      assert.equal((await verified.json() as any).data.verified, true);
+    });
     await test("browser login issues HttpOnly cookies without returning credentials", async () => {
       const response = await fetch(`${base}/auth/login`, { method: "POST", headers: { "Content-Type": "application/json", "X-NLBB-Client": "web", Origin: "http://localhost:5181" }, body: JSON.stringify({ email: "customer@test.local", password: "password123" }) });
       assert.equal(response.status, 200);
