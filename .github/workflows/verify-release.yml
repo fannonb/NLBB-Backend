@@ -1,0 +1,47 @@
+name: Verify deployed API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check release endpoints
+        env:
+          API_URL: https://api.nlbb.co.ke/api
+        run: |
+          node --input-type=module <<'JS'
+          const base = process.env.API_URL;
+          let failure;
+          for (let attempt = 1; attempt <= 12; attempt++) {
+            try {
+              for (const path of ['/health/ready', '/config/public', '/providers/cards?limit=1']) {
+                const response = await fetch(base + path, { signal: AbortSignal.timeout(20000) });
+                if (!response.ok) throw Error(`${path} HTTP ${response.status}`);
+                const body = await response.json();
+                if (!body.success) throw Error(`${path} returned an unsuccessful response`);
+                if (path.includes('/cards')) {
+                  if (!Array.isArray(body.data.items)) throw Error('Missing provider cards');
+                  if (body.data.items.some((item) => 'mpesaPhone' in item || 'ownerUserId' in item)) throw Error('Private fields in public cards');
+                }
+                console.log(`${path} HTTP ${response.status}`);
+              }
+              process.exit(0);
+            } catch (error) {
+              failure = error.message;
+              console.log(`Attempt ${attempt}: ${failure}`);
+              if (attempt < 12) await new Promise((resolve) => setTimeout(resolve, 20000));
+            }
+          }
+          console.error(failure);
+          process.exit(1);
+          JS
