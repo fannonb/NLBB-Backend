@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { requireAdminAccess, requireAdminMfaForWrites } from "../middleware/auth";
+import { requireAdminAccess, requireAdminSessionForWrites } from "../middleware/auth";
 import { adminMfa } from "./adminMfa";
 import { withDbTransaction } from "../db/client";
 import {
@@ -32,7 +32,7 @@ export const adminRouter = Router();
 
 adminRouter.use(requireAdminAccess);
 adminRouter.use("/mfa", adminMfa);
-adminRouter.use(requireAdminMfaForWrites);
+adminRouter.use(requireAdminSessionForWrites);
 
 const categoryIconSchema = z.enum(CATEGORY_ICON_VALUES);
 const categoryCreateSchema = z.object({

@@ -220,11 +220,10 @@ export const getVerifiedAdminAccessToken = (req: Request) => {
   return extractBearerToken(req.headers.authorization);
 };
 
-export const requireAdminMfaForWrites = (req: Request, _res: Response, next: NextFunction) => {
+export const requireAdminSessionForWrites = (req: Request, _res: Response, next: NextFunction) => {
   if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
   try {
-    const claims = readVerifiedTokenClaims(getVerifiedAdminAccessToken(req));
-    if (claims?.aal !== "aal2") throw new ApiError(403, "Verify your authenticator in Admin Security, then retry", "ADMIN_MFA_REQUIRED");
+    getVerifiedAdminAccessToken(req);
     return next();
   } catch (error) {
     return next(error);

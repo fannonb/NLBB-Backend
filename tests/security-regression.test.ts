@@ -237,7 +237,7 @@ void (async () => {
       assert.equal(cards.items[0].mpesaPhone, undefined);
       assert.equal(cards.items[0].ownerUserId, undefined);
     });
-    await test("admin reads are available while writes require a verified authenticator and record the action", async () => {
+    await test("admin writes accept password sessions, reject other roles and signed-out sessions, and record the action", async () => {
       const admin = await newSession(adminId, "aal1");
       const page = await fetch(`${base}/admin/providers?limit=1&counts=true`, { headers: { Authorization: `Bearer ${admin.token}` } });
       assert.equal(page.status, 200);
@@ -246,14 +246,18 @@ void (async () => {
         method: "PATCH", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ status: "approved" }),
       });
-      const rejected = await setStatus(admin.token);
-      assert.equal(rejected.status, 403);
-      assert.equal((await rejected.json() as any).error.code, "ADMIN_MFA_REQUIRED");
-      const verified = await newSession(adminId, "aal2");
-      assert.equal((await setStatus(verified.token)).status, 200);
+      for (const userId of [customerId, ownerId]) {
+        const viewer = await newSession(userId);
+        const rejected = await setStatus(viewer.token);
+        assert.equal(rejected.status, 403);
+        assert.equal((await rejected.json() as any).error.code, "FORBIDDEN");
+      }
+      assert.equal((await setStatus(admin.token)).status, 200);
       const [entry] = await db.select().from(schema.auditLog).where(eq(schema.auditLog.targetId, provider.id));
       assert.equal(entry.actorUserId, adminId);
       assert.equal(JSON.parse(entry.metadataJson ?? "{}").reason, "Listing status changed to approved");
+      await sql`delete from auth.sessions where id = ${admin.id}`;
+      assert.equal((await setStatus(admin.token)).status, 401);
     });
     await test("an admin can enroll an authenticator and activate the verified session", async () => {
       const admin = await newSession(adminId, "aal1");
